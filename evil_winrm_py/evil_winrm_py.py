@@ -1443,6 +1443,20 @@ def interactive_shell(r_pool: RunspacePool) -> None:
     """Runs the interactive pseudo-shell."""
     log.info("Starting interactive PowerShell session...")
 
+    # A stray bracketed-paste END marker (ESC[201~) is not a registered escape
+    # sequence in prompt_toolkit, so it is inserted as literal "[201~" text and
+    # drawn on screen. This happens when a paste starts while the previous
+    # command still runs, so the START marker (ESC[200~) is lost. Register the
+    # END marker to be ignored, so the parser consumes it instead of showing it.
+    # Proper pastes are unaffected (the parser reads them from the START marker).
+    try:
+        from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+        from prompt_toolkit.keys import Keys as _Keys
+
+        ANSI_SEQUENCES.setdefault("\x1b[201~", _Keys.Ignore)
+    except Exception:
+        pass
+
     # Set up history file
     if not HISTORY_FILE.exists():
         Path(HISTORY_FILE).touch()
@@ -1474,6 +1488,14 @@ def interactive_shell(r_pool: RunspacePool) -> None:
                 complete_while_typing=False,
                 key_bindings=kb,
             )
+
+            # Remove stray bracketed-paste markers (ESC[200~ / ESC[201~). A
+            # terminal wraps a paste in these markers. If a paste starts while
+            # the previous command still runs, one marker can leak into the next
+            # prompt and show as literal "[200~" or "[201~" text. These are
+            # never valid in a command, so strip them before anything is sent.
+            if command:
+                command = re.sub(r"\x1b?\[20[01]~", "", command)
 
             if not command or not command.strip():
                 continue
