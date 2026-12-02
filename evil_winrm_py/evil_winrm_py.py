@@ -2002,6 +2002,13 @@ def main():
         with WSManEWP(
             server=args.ip,
             port=args.port,
+            # Each command poll runs a blocking WinRM "Receive" that lasts up to
+            # operation_timeout when the command sends no output. Ctrl+C is held
+            # (see DelayedKeyboardInterrupt) until that Receive returns, so a long
+            # timeout makes Ctrl+C feel unresponsive on a blocked command (e.g. a
+            # RunasCs reverse shell). A short timeout lets the held Ctrl+C fire
+            # within a few seconds. read_timeout (30) stays above it.
+            operation_timeout=5,
             auth=auth,
             encryption=encryption,
             username=args.user,
