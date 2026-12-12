@@ -55,6 +55,123 @@ except ImportError:
         pass
 
 
+def _check_gssapi_krb5_linkage():
+    """On macOS, verify gssapi links to MIT krb5 (Homebrew), not Heimdal.
+
+    Heimdal (the macOS system library) cannot read impacket-forged ccache
+    files.  MIT krb5 from Homebrew handles them correctly.  When the wrong
+    library is detected and Homebrew krb5 is present, rebuild gssapi in
+    place and tell the user to re-run.
+    """
+    if sys.platform != "darwin" or not is_kerb_available:
+        return
+    import ctypes.util
+    import subprocess
+    try:
+        import gssapi.raw.sec_contexts as _sc
+        so_path = _sc.__file__
+    except Exception:
+        return
+    try:
+        out = subprocess.check_output(["otool", "-L", so_path],
+                                      text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return
+    if "/opt/homebrew/opt/krb5/" in out:
+        return  # already linked to MIT krb5
+    if "GSS.framework" not in out and "libgssapi_krb5" not in out:
+        return  # unknown layout, skip
+    brew_lib = "/opt/homebrew/opt/krb5/lib/libgssapi_krb5.dylib"
+    if not os.path.exists(brew_lib):
+        return  # MIT krb5 not installed via Homebrew
+    venv_python = sys.executable
+    print(
+        "\033[33m[!] gssapi is linked to macOS Heimdal — Kerberos ccache "
+        "auth will fail.\033[0m"
+    )
+    print("\033[33m[!] Rebuilding gssapi against MIT krb5 (Homebrew)...\033[0m")
+    env = os.environ.copy()
+    env["GSSAPI_MAIN_LIB"] = brew_lib
+    env["GSSAPI_LINKER_ARGS"] = "-L/opt/homebrew/opt/krb5/lib -lgssapi_krb5"
+    env["GSSAPI_COMPILER_ARGS"] = "-I/opt/homebrew/opt/krb5/include"
+    env["PATH"] = "/opt/homebrew/opt/krb5/bin:" + env.get("PATH", "")
+    env["C_INCLUDE_PATH"] = "/opt/homebrew/opt/krb5/include"
+    env["LIBRARY_PATH"] = "/opt/homebrew/opt/krb5/lib"
+    env["PKG_CONFIG_PATH"] = "/opt/homebrew/opt/krb5/lib/pkgconfig"
+    try:
+        subprocess.check_call(
+            ["uv", "pip", "install", "--reinstall", "--no-binary", "gssapi",
+             "gssapi", "--python", venv_python, "--no-cache"],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        print(
+            "\033[32m[+] Rebuilt gssapi against MIT krb5.  "
+            "Re-run your command.\033[0m"
+        )
+    except Exception as exc:
+        print(f"\033[31m[-] Auto-rebuild failed: {exc}\033[0m")
+        print(
+            "\033[31m[-] Run manually:\n"
+            "    GSSAPI_MAIN_LIB=/opt/homebrew/opt/krb5/lib/libgssapi_krb5.dylib "
+            "uv pip install --reinstall --no-binary gssapi gssapi --no-cache "
+            f"--python {venv_python}\033[0m"
+        )
+    sys.exit(1)
+
+
+_check_gssapi_krb5_linkage()
+
+
+def _warn_ccache_spn_case(target_host):
+    """Warn when the ccache ticket SPN has uppercase characters.
+
+    MIT krb5 looks up service tickets with a lowercase SPN.  impacket
+    forges them with uppercase by default.  The case-sensitive ccache
+    lookup fails silently.  Detect this and tell the user to re-forge.
+    """
+    ccache_path = os.environ.get("KRB5CCNAME", "")
+    if ccache_path.startswith("FILE:"):
+        ccache_path = ccache_path[5:]
+    if not ccache_path or not os.path.isfile(ccache_path):
+        return
+    try:
+        with open(ccache_path, "rb") as f:
+            data = f.read()
+        strings = []
+        cur = bytearray()
+        for b in data:
+            if 32 <= b < 127:
+                cur.append(b)
+            else:
+                if len(cur) >= 3:
+                    strings.append(cur.decode("ascii"))
+                cur = bytearray()
+        if cur and len(cur) >= 3:
+            strings.append(cur.decode("ascii"))
+    except Exception:
+        return
+    svc_names = ["HTTP", "WSMAN", "CIFS", "LDAP", "HOST", "http",
+                 "wsman", "cifs", "ldap", "host"]
+    for i, s in enumerate(strings):
+        if s in svc_names and i + 1 < len(strings):
+            hostname = strings[i + 1]
+            spn = "{}/{}".format(s, hostname)
+            if spn != spn.lower():
+                print(
+                    "\033[33m[!] ccache ticket SPN has uppercase "
+                    "characters ({}).\033[0m".format(spn)
+                )
+                print(
+                    "\033[33m[!] MIT krb5 uses lowercase lookups "
+                    "— this ticket will not match.\033[0m"
+                )
+                print(
+                    "\033[33m[!] Re-forge with:  "
+                    "-spn {}\033[0m".format(spn.lower())
+                )
+                return
+
+
 # check if mcp is installed
 is_mcp_available = importlib_util.find_spec("mcp") is not None
 
@@ -1961,6 +2078,9 @@ def main():
                 )
         else:
             args.spn_prefix = args.spn_hostname = None
+
+        if auth == "kerberos" and sys.platform == "darwin":
+            _warn_ccache_spn_case(args.ip)
 
         if args.no_pass:
             args.password = None
